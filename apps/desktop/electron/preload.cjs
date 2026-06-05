@@ -3,6 +3,14 @@ const { contextBridge, ipcRenderer, webUtils } = require('electron')
 contextBridge.exposeInMainWorld('hermesDesktop', {
   getConnection: () => ipcRenderer.invoke('hermes:connection'),
   getBootProgress: () => ipcRenderer.invoke('hermes:boot-progress:get'),
+  getLlmProviderWarning: () => ipcRenderer.invoke('hermes:llm-provider-warning:get'),
+  dismissLlmProviderWarning: () => ipcRenderer.invoke('hermes:llm-provider-warning:dismiss'),
+  reprobeLlmProvider: () => ipcRenderer.invoke('hermes:llm-provider-warning:reprobe'),
+  onLlmProviderWarning: callback => {
+    const listener = (_event, payload) => callback(payload)
+    ipcRenderer.on('hermes:llm-provider-warning', listener)
+    return () => ipcRenderer.removeListener('hermes:llm-provider-warning', listener)
+  },
   getConnectionConfig: () => ipcRenderer.invoke('hermes:connection-config:get'),
   saveConnectionConfig: payload => ipcRenderer.invoke('hermes:connection-config:save', payload),
   applyConnectionConfig: payload => ipcRenderer.invoke('hermes:connection-config:apply', payload),

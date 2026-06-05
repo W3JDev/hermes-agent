@@ -486,6 +486,30 @@ let bootProgressState = {
   timestamp: Date.now()
 }
 
+// Latched LLM-provider warning surfaced to the renderer. Populated after the
+// Hermes backend becomes ready by probeHermesLlmProvider(); cleared when the
+// user dismisses the banner (hermes:llm-provider-warning:dismiss) or the
+// connection is reset.
+let llmProviderWarning = null
+
+function broadcastLlmProviderWarning() {
+  if (!mainWindow || mainWindow.isDestroyed()) return
+  const { webContents } = mainWindow
+  if (!webContents || webContents.isDestroyed()) return
+  webContents.send('hermes:llm-provider-warning', llmProviderWarning)
+}
+
+function setLlmProviderWarning(warning) {
+  llmProviderWarning = warning
+  broadcastLlmProviderWarning()
+}
+
+function clearLlmProviderWarning() {
+  if (llmProviderWarning === null) return
+  llmProviderWarning = null
+  broadcastLlmProviderWarning()
+}
+
 function flushDesktopLogBufferSync() {
   if (!desktopLogBuffer) return
   const chunk = desktopLogBuffer
@@ -3236,8 +3260,234 @@ function resetHermesConnection() {
     hermesProcess.kill('SIGTERM')
   }
 
+  // Stale LLM warning is no longer useful once the connection is reset; the
+  // next startHermes() call will re-probe and either re-issue or clear it.
+  clearLlmProviderWarning()
+
   hermesProcess = null
   resetBootProgressForReconnect()
+}
+
+// ---------------------------------------------------------------------------
+// LLM provider reachability probe
+// ---------------------------------------------------------------------------
+// Reads ~/.hermes/config.yaml (or the HERMES_HOME override), extracts the
+// active provider's base_url (model.base_url -> providers[model.provider]
+// .base_url), and does a fast TCP connect + lightweight HTTP probe. If the
+// endpoint is unreachable we surface a non-blocking warning to the renderer
+// (banner) instead of letting the user discover the failure via repeated
+// "API call failed after 5 retries: Connection error" chat bubbles.
+
+const HERMES_CONFIG_PATH = path.join(HERMES_HOME, 'config.yaml')
+const LLM_PROBE_TIMEOUT_MS = 4000
+
+// Tiny YAML-subset reader. We only need top-level `model:` and the
+// `providers:` block plus each provider's scalar fields. Returning a
+// plain object is enough — no need to pull a full YAML library into the
+// desktop bundle just for this.
+function readHermesConfigShallow() {
+  let raw
+  try {
+    raw = fs.readFileSync(HERMES_CONFIG_PATH, 'utf8')
+  } catch {
+    return null
+  }
+
+  const lines = raw.split(/\r?\n/)
+  const result = { model: {}, providers: {} }
+  let section = null
+  let currentProvider = null
+  let baseIndent = -1
+
+  function stripQuotes(value) {
+    const trimmed = String(value || '').trim()
+    if (
+      (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+      (trimmed.startsWith("'") && trimmed.endsWith("'"))
+    ) {
+      return trimmed.slice(1, -1)
+    }
+    return trimmed
+  }
+
+  function envSubst(value) {
+    // ${VAR} -> process.env.VAR (or leave the placeholder if unset, like
+    // the Python loader does for the api_key field; base_url is rarely
+    // env-substituted but be safe).
+    return String(value).replace(/\$\{([A-Z_][A-Z0-9_]*)\}/g, (_, name) => {
+      return process.env[name] || ''
+    })
+  }
+
+  for (const rawLine of lines) {
+    if (!rawLine.trim() || rawLine.trim().startsWith('#')) continue
+
+    const indent = rawLine.match(/^ */)[0].length
+    const line = rawLine.trim()
+
+    if (indent === 0) {
+      // Top-level section
+      const m = line.match(/^([A-Za-z_][A-Za-z0-9_-]*)\s*:\s*(.*)$/)
+      if (!m) {
+        section = null
+        currentProvider = null
+        continue
+      }
+      const key = m[1]
+      const value = m[2]
+      if (value) {
+        if (key === 'model') result.model = stripQuotes(value)
+        else if (section === 'providers' && currentProvider) {
+          result.providers[currentProvider][key] = envSubst(stripQuotes(value))
+        } else {
+          result[key] = envSubst(stripQuotes(value))
+        }
+        section = null
+        currentProvider = null
+      } else {
+        section = key
+        baseIndent = indent
+        if (key === 'model') result.model = {}
+        else if (key === 'providers') result.providers = {}
+        currentProvider = null
+      }
+      continue
+    }
+
+    if (section === 'model' && indent > baseIndent) {
+      const m = line.match(/^([A-Za-z_][A-Za-z0-9_-]*)\s*:\s*(.*)$/)
+      if (!m) continue
+      const value = m[2]
+      if (value) {
+        result.model[m[1]] = envSubst(stripQuotes(value))
+      } else if (m[1] === 'providers' || m[1].endsWith('_providers')) {
+        // nested map we don't need
+      } else {
+        // nested map
+      }
+      continue
+    }
+
+    if (section === 'providers' && indent > baseIndent) {
+      const providerMatch = line.match(/^([A-Za-z0-9_-]+)\s*:\s*(.*)$/)
+      if (providerMatch && indent === baseIndent + 2 && providerMatch[2] === '') {
+        currentProvider = providerMatch[1]
+        result.providers[currentProvider] = result.providers[currentProvider] || {}
+        continue
+      }
+      if (currentProvider && indent > baseIndent + 2) {
+        const m = line.match(/^([A-Za-z_][A-Za-z0-9_-]*)\s*:\s*(.*)$/)
+        if (m) {
+          result.providers[currentProvider][m[1]] = envSubst(stripQuotes(m[2]))
+        }
+      }
+    }
+  }
+
+  // Normalize: if `model:` was a single string, leave it; if it was a block
+  // we already populated it.
+  return result
+}
+
+function resolveActiveLlmProvider() {
+  const config = readHermesConfigShallow()
+  if (!config) return { provider: null, baseUrl: null, configMissing: true }
+
+  const provider = config.model?.provider
+  const baseUrl =
+    config.model?.base_url ||
+    (provider && config.providers?.[provider]?.base_url) ||
+    null
+
+  return { provider: provider || null, baseUrl, configMissing: false }
+}
+
+function probeHttpEndpoint(rawUrl, timeoutMs) {
+  return new Promise(resolve => {
+    let parsed
+    try {
+      parsed = new URL(rawUrl)
+    } catch (error) {
+      resolve({ ok: false, reason: `invalid URL: ${error.message}` })
+      return
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      resolve({ ok: false, reason: `unsupported protocol ${parsed.protocol}` })
+      return
+    }
+
+    const lib = parsed.protocol === 'https:' ? https : http
+    const req = lib.request(
+      {
+        method: 'GET',
+        hostname: parsed.hostname,
+        port: parsed.port || (parsed.protocol === 'https:' ? 443 : 80),
+        path: parsed.pathname === '/' ? '/health' : parsed.pathname,
+        timeout: timeoutMs,
+        // Don't follow redirects — we only care whether the host answers.
+        headers: { 'user-agent': 'hermes-desktop/llm-probe' }
+      },
+      res => {
+        // Any HTTP response means the host is alive; even 401/404 confirms
+        // the LLM is running and reachable. Connection-level errors
+        // (ECONNREFUSED, ETIMEDOUT, ENOTFOUND) will surface as `error`.
+        res.resume()
+        resolve({ ok: true, status: res.statusCode || 0 })
+      }
+    )
+    req.on('timeout', () => {
+      req.destroy(new Error('probe timeout'))
+    })
+    req.on('error', error => {
+      resolve({ ok: false, reason: error.code || error.message })
+    })
+    req.end()
+  })
+}
+
+async function probeHermesLlmProvider() {
+  const { provider, baseUrl, configMissing } = resolveActiveLlmProvider()
+  if (configMissing) {
+    return { warning: null, reason: 'no config' }
+  }
+  if (!baseUrl) {
+    return { warning: null, reason: 'no base_url' }
+  }
+
+  const probe = await probeHttpEndpoint(baseUrl, LLM_PROBE_TIMEOUT_MS)
+  if (probe.ok) {
+    return { warning: null, reason: 'reachable', provider, baseUrl, status: probe.status }
+  }
+
+  const reason = probe.reason || 'unknown'
+  // Map common failure codes to actionable advice the user will see in the
+  // banner. ECONNREFUSED is the headline case (Shopee Codex bridge not
+  // running); ENOTFOUND/EAI_AGAIN means DNS / network; everything else
+  // is generic.
+  let hint
+  if (reason === 'ECONNREFUSED') {
+    hint =
+      provider === 'codex'
+        ? 'The Shopee Codex bridge is not running. Start it with start_shopee_bridge_watchdog.cmd.'
+        : `The local server at ${baseUrl} is refusing connections. Is the provider service running?`
+  } else if (reason === 'ENOTFOUND' || reason === 'EAI_AGAIN') {
+    hint = `DNS lookup failed for ${baseUrl}. Check your network or VPN.`
+  } else if (reason === 'probe timeout') {
+    hint = `${baseUrl} did not respond within ${LLM_PROBE_TIMEOUT_MS / 1000}s.`
+  } else {
+    hint = `${baseUrl} is unreachable (${reason}).`
+  }
+
+  return {
+    warning: {
+      provider,
+      baseUrl,
+      reason,
+      hint,
+      probedAt: Date.now()
+    },
+    reason: 'unreachable'
+  }
 }
 
 async function startHermes() {
@@ -3368,6 +3618,33 @@ async function startHermes() {
       running: true,
       error: null
     })
+
+    // Probe the configured LLM provider. This is non-blocking: any failure
+    // is surfaced as a banner the user can act on (or dismiss), not a hard
+    // boot error. We catch and log so an unexpected throw can't take the
+    // desktop down.
+    advanceBootProgress('backend.llm_probe', 'Checking LLM provider', 96).catch(() => {})
+    probeHermesLlmProvider()
+      .then(result => {
+        if (result.warning) {
+          rememberLog(
+            `[llm-probe] ${result.warning.provider || 'provider'} unreachable ` +
+              `at ${result.warning.baseUrl} (${result.warning.reason})`
+          )
+          setLlmProviderWarning(result.warning)
+        } else {
+          rememberLog(`[llm-probe] OK: ${result.reason}`)
+          clearLlmProviderWarning()
+        }
+      })
+      .catch(error => {
+        rememberLog(`[llm-probe] probe error: ${error?.message || error}`)
+      })
+      .finally(() => {
+        advanceBootProgress('backend.llm_probe_done', 'LLM provider check complete', 98).catch(
+          () => {}
+        )
+      })
 
     return {
       baseUrl,
@@ -3575,6 +3852,20 @@ ipcMain.handle('hermes:bootstrap:cancel', async () => {
 })
 ipcMain.handle('hermes:boot-progress:get', async () => bootProgressState)
 ipcMain.handle('hermes:bootstrap:get', async () => getBootstrapState())
+ipcMain.handle('hermes:llm-provider-warning:get', async () => llmProviderWarning)
+ipcMain.handle('hermes:llm-provider-warning:dismiss', async () => {
+  clearLlmProviderWarning()
+  return { ok: true }
+})
+ipcMain.handle('hermes:llm-provider-warning:reprobe', async () => {
+  const result = await probeHermesLlmProvider()
+  if (result.warning) {
+    setLlmProviderWarning(result.warning)
+  } else {
+    clearLlmProviderWarning()
+  }
+  return result
+})
 ipcMain.handle('hermes:connection-config:get', async () => sanitizeDesktopConnectionConfig())
 ipcMain.handle('hermes:connection-config:test', async (_event, payload) => testDesktopConnectionConfig(payload))
 ipcMain.handle('hermes:connection-config:save', async (_event, payload) => {

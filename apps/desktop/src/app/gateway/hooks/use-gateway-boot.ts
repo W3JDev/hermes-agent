@@ -10,6 +10,7 @@ import {
   setDesktopBootStep
 } from '@/store/boot'
 import { setGateway } from '@/store/gateway'
+import { setLlmProviderWarning } from '@/store/llm-provider-warning'
 import { notify, notifyError } from '@/store/notifications'
 import { $connection, setConnection, setGatewayState, setSessionsLoading } from '@/store/session'
 import type { RpcEvent } from '@/types/hermes'
@@ -68,6 +69,18 @@ export function useGatewayBoot({
       .getBootProgress()
       .then(snapshot => applyDesktopBootProgress(snapshot))
       .catch(() => undefined)
+
+    // LLM provider reachability warning -- set by the desktop main process
+    // after the backend becomes ready. We hydrate from the snapshot RPC and
+    // then stay live via the event channel so dismiss / re-probe from the
+    // IPC bridge round-trips back to the renderer without a full reload.
+    void desktop
+      .getLlmProviderWarning()
+      .then(warning => setLlmProviderWarning(warning ?? null))
+      .catch(() => undefined)
+    const offLlmProviderWarning = desktop.onLlmProviderWarning(warning =>
+      setLlmProviderWarning(warning ?? null)
+    )
 
     setDesktopBootStep({
       phase: 'renderer.boot',
@@ -160,6 +173,7 @@ export function useGatewayBoot({
       offExit()
       offWindowState?.()
       offBootProgress()
+      offLlmProviderWarning()
       gateway.close()
       publish(null)
       callbacksRef.current.onGatewayReady(null)

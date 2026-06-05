@@ -2,12 +2,16 @@ export {}
 
 declare global {
   interface Window {
-    hermesDesktop: {
-      getConnection: () => Promise<HermesConnection>
-      getBootProgress: () => Promise<DesktopBootProgress>
-      getConnectionConfig: () => Promise<DesktopConnectionConfig>
-      saveConnectionConfig: (payload: DesktopConnectionConfigInput) => Promise<DesktopConnectionConfig>
-      applyConnectionConfig: (payload: DesktopConnectionConfigInput) => Promise<DesktopConnectionConfig>
+      hermesDesktop: {
+        getConnection: () => Promise<HermesConnection>
+        getBootProgress: () => Promise<DesktopBootProgress>
+        getLlmProviderWarning: () => Promise<DesktopLlmProviderWarning | null>
+        dismissLlmProviderWarning: () => Promise<{ ok: boolean }>
+        reprobeLlmProvider: () => Promise<{ reason: string; warning: DesktopLlmProviderWarning | null }>
+        onLlmProviderWarning: (callback: (payload: DesktopLlmProviderWarning | null) => void) => () => void
+        getConnectionConfig: () => Promise<DesktopConnectionConfig>
+        saveConnectionConfig: (payload: DesktopConnectionConfigInput) => Promise<DesktopConnectionConfig>
+        applyConnectionConfig: (payload: DesktopConnectionConfigInput) => Promise<DesktopConnectionConfig>
       testConnectionConfig: (payload: DesktopConnectionConfigInput) => Promise<DesktopConnectionTestResult>
       api: <T>(request: HermesApiRequest) => Promise<T>
       notify: (payload: HermesNotification) => Promise<boolean>
@@ -177,6 +181,14 @@ export interface DesktopConnectionTestResult {
   baseUrl: string
   ok: boolean
   version: string | null
+}
+
+export interface DesktopLlmProviderWarning {
+  provider: string | null
+  baseUrl: string
+  reason: string
+  hint: string
+  probedAt: number
 }
 
 export interface DesktopBootProgress {
