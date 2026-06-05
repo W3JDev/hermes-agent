@@ -739,6 +739,13 @@ def build_anthropic_client(
         # don't follow Anthropic's sk-ant-* prefix convention and would be
         # misclassified as OAuth tokens.
         kwargs["api_key"] = api_key
+        # Suppress ANTHROPIC_AUTH_TOKEN env var bleed: the Anthropic SDK
+        # auto-reads this and sends it as Authorization: Bearer alongside
+        # the correct x-api-key header.  Third-party proxies may check
+        # Authorization first and reject the wrong credential with HTTP 401.
+        # Temporarily clear the env var during client construction so the
+        # SDK does not pick it up.
+        os.environ.pop("ANTHROPIC_AUTH_TOKEN", None)
         if common_betas:
             kwargs["default_headers"] = {"anthropic-beta": ",".join(common_betas)}
     elif _is_oauth_token(api_key):
@@ -755,6 +762,8 @@ def build_anthropic_client(
     else:
         # Regular API key → x-api-key header + common betas
         kwargs["api_key"] = api_key
+        # Suppress ANTHROPIC_AUTH_TOKEN env var bleed (same as third-party path).
+        os.environ.pop("ANTHROPIC_AUTH_TOKEN", None)
         if common_betas:
             kwargs["default_headers"] = {"anthropic-beta": ",".join(common_betas)}
 
